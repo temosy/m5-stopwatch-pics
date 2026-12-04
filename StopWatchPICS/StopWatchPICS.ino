@@ -556,6 +556,7 @@ void poll_weather() {
                 unsigned(r.status==local_weather::Result::Ready));
 }
 
+void report_battery_diag();
 void poll_clock_command() {
   static char line[296];
   static uint16_t len = 0;
@@ -565,7 +566,9 @@ void poll_clock_command() {
     if (c=='\r') continue;
     if (c=='\n') {
       line[len]=0;
-      if (!overflow && len==20 && !memcmp(line,"JST_EPOCH ",10) &&
+      if (!overflow && !strcmp(line,"PICS_DIAG") && power_source==PowerSource::External) {
+        report_battery_diag();
+      } else if (!overflow && len==20 && !memcmp(line,"JST_EPOCH ",10) &&
           power_source==PowerSource::External) {
         uint64_t epoch=0;
         bool digits=true;
@@ -755,6 +758,76 @@ uint32_t battery_run_seconds(uint64_t now) {
   return battery_before_boot+uint32_t((now-battery_started_ms)/1000);
 }
 
+// Separate NVS key: preserve the existing endurance, photos, Wi-Fi and alarm settings.
+enum WakeDiag : uint8_t { NoYellow=0, YellowPending, YellowReturned, YellowFailed, YellowNoPanel };
+constexpr uint32_t battery_diag_tag=0x42444731;
+struct BatteryDiagSample {
+  uint32_t sample_s=0, yellow_s=0;
+  uint16_t last_mv=0, min_mv=0, yellow_mv=0;
+  uint8_t valid=0, yellow=NoYellow, wake_error=0, awake=0, reboot=0, approx=0;
+};
+struct BatteryDiagRecord {
+  uint32_t tag=battery_diag_tag;
+  BatteryDiagSample live{}, last{};
+};
+BatteryDiagRecord battery_diag;
+uint64_t next_diag_sample_ms=0;
+const char* battery_diag_key="battery_diag1";
+bool save_battery_diag() {
+  if(endurance_can_save &&
+     endurance_store.putBytes(battery_diag_key,&battery_diag,sizeof(battery_diag))==sizeof(battery_diag))
+    return true;
+  Serial.println("PICS battery diag storage unavailable");
+  return false;
+}
+void load_battery_diag() {
+  if(!endurance_can_save) return;
+  BatteryDiagRecord loaded;
+  if(endurance_store.getBytesLength(battery_diag_key)==sizeof(loaded) &&
+     endurance_store.getBytes(battery_diag_key,&loaded,sizeof(loaded))==sizeof(loaded) &&
+     loaded.tag==battery_diag_tag) battery_diag=loaded;
+  // Previous-run evidence remains frozen even if USB causes more boots.
+  if(endurance_resume_pending && battery_diag.live.valid) {
+    battery_diag.live.reboot=uint8_t(esp_reset_reason());
+    save_battery_diag();
+  }
+}
+void print_battery_diag(const char* which,const BatteryDiagSample& d) {
+  Serial.printf("PICS battery diag %s valid=%u sample_s=%lu last_mv=%u min_mv=%u awake=%u yellow=%u yellow_s=%lu yellow_mv=%u wake_error=%u reboot=%u approx=%u\n",
+      which,unsigned(d.valid),(unsigned long)d.sample_s,unsigned(d.last_mv),unsigned(d.min_mv),
+      unsigned(d.awake),unsigned(d.yellow),(unsigned long)d.yellow_s,unsigned(d.yellow_mv),
+      unsigned(d.wake_error),unsigned(d.reboot),unsigned(d.approx));
+}
+void report_battery_diag() {
+  Serial.printf("PICS battery diag boot reset=%u endurance_last_s=%lu interrupted=%u\n",
+      unsigned(esp_reset_reason()),(unsigned long)endurance.last_seconds,unsigned(endurance.last_interrupted));
+  print_battery_diag("last",battery_diag.last);
+  print_battery_diag("live",battery_diag.live);
+}
+uint16_t read_battery_diag_mv() {
+  uint16_t mv=0;
+  // Zero means unavailable, never a 0 mV battery.
+  return M5.Power.M5pm1.getBatteryVoltage(&mv) && mv>0 && mv<=5000 ? mv : 0;
+}
+void sample_battery_diag(uint64_t now) {
+  auto& d=battery_diag.live;
+  const uint16_t mv=read_battery_diag_mv();
+  d.valid=1;
+  d.sample_s=battery_run_seconds(now);
+  d.awake=screen_awake;
+  d.last_mv=mv;
+  if(mv && (!d.min_mv || mv<d.min_mv)) d.min_mv=mv;
+}
+void save_yellow_diag(uint64_t now,WakeDiag result,uint8_t error) {
+  if(power_source!=PowerSource::Battery || !endurance.active || endurance_resume_pending) return;
+  auto& d=battery_diag.live;
+  sample_battery_diag(now);
+  d.yellow_s=d.sample_s;
+  d.yellow_mv=d.last_mv;
+  d.yellow=result;
+  d.wake_error=error;
+  save_battery_diag();
+}
 int read_vin_mv() {
   uint8_t raw[2];
   return M5.Power.M5pm1.readRegister(0x24,raw,sizeof(raw))
@@ -767,6 +840,13 @@ PowerSource classify_vin(int mv) {
 }
 void finish_battery_run(uint64_t now,bool approximate) {
   if (!endurance.active) return;
+  if(battery_diag.live.valid) {
+    battery_diag.live.approx=approximate;
+    battery_diag.last=battery_diag.live;
+    battery_diag.live={};
+    save_battery_diag();
+    print_battery_diag("last",battery_diag.last);
+  }
   endurance.last_seconds=battery_run_seconds(now);
   endurance.last=endurance.live;
   endurance.live={};
@@ -879,10 +959,14 @@ void update_power_source(uint64_t now) {
           endurance_approx=false;
           endurance.checkpoint_seconds=0;
           endurance.live={};
+          battery_diag.live={};
         }
         endurance.active=true;
         endurance.reserved=0;
         endurance_resume_pending=false;
+        sample_battery_diag(now);
+        next_diag_sample_ms=now+5000;
+        save_battery_diag();
         save_endurance();
         Serial.printf("PICS endurance battery vin=%d resumed_s=%lu\n",vin_mv,(unsigned long)battery_before_boot);
       } else if (endurance.active) {
@@ -917,10 +1001,15 @@ void update_power_source(uint64_t now) {
     }
   }
   if (endurance.active && !endurance_resume_pending && measured==PowerSource::Battery) {
+    if(now>=next_diag_sample_ms) {
+      next_diag_sample_ms=now+5000;
+      sample_battery_diag(now);
+    }
     const uint32_t secs=battery_run_seconds(now);
     if (secs>=endurance.checkpoint_seconds && secs-endurance.checkpoint_seconds>=60) {
       endurance.checkpoint_seconds=secs;
       save_endurance();
+      save_battery_diag();
     }
   }
 }
@@ -1701,6 +1790,8 @@ void setup() {
   if (panel_ready) {
     ui_fonts::begin();
     load_endurance();
+    load_battery_diag();
+    report_battery_diag();
     load_oled_auto();
     oled_rail_trial::report_preflight();
     oled_rail_trial::Probe last;
@@ -1759,8 +1850,12 @@ void loop() {
   // A short yellow press keeps the old action. Hold it to open settings.
   if (M5.BtnA.wasPressed()) {
     alarm_ignore_yellow_release = !screen_awake || alarm_ringing;
+    if (!screen_awake && !panel_ready) save_yellow_diag(run_ms,YellowNoPanel,0);
     if (!screen_awake && panel_ready) {
+      save_yellow_diag(run_ms,YellowPending,0);
       force_redraw = wake_screen();
+      save_yellow_diag(elapsed_ms(),force_redraw ? YellowReturned : YellowFailed,
+                       force_redraw ? 0 : uint8_t(oled_rail_trial::probe.error));
       screen_activity_at = now;
       Serial.printf("PICS yellow wake ok=%u scans=%lu ms=%lu\n",unsigned(screen_awake),
                     (unsigned long)scan_cycles, (unsigned long)now);
